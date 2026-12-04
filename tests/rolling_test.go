@@ -1142,7 +1142,8 @@ var _ = Describe("Test Rolling", func() {
 				3: {IsDynnode: false},
 			},
 			additionalTestBehaviour: &mock.AdditionalTestBehaviour{
-				SignalDelayMs: 500, // this is carefully crafted to fire just when `ydbops` waits for second node
+				// TODO (@milad): Wait for action completion instead of a fixed delay to avoid flakes.
+				SignalDelayMs: 500,
 			},
 			steps: []StepData{
 				{
@@ -1176,6 +1177,13 @@ var _ = Describe("Test Rolling", func() {
 								AvailabilityMode: Ydb_Maintenance.AvailabilityMode_AVAILABILITY_MODE_STRONG,
 							},
 							ActionGroups: mock.MakeActionGroupsFromNodeIds(1, 2),
+						},
+						&Ydb_Maintenance.CompleteActionRequest{
+							ActionUids: []*Ydb_Maintenance.ActionUid{{
+								TaskUid:  "task-UUID-1",
+								GroupId:  "group-UUID-1",
+								ActionId: "action-UUID-1",
+							}},
 						},
 						&Ydb_Maintenance.DropMaintenanceTaskRequest{
 							TaskUid: "task-UUID-1",

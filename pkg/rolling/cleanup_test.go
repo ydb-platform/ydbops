@@ -225,8 +225,81 @@ func TestCleanupRPCWithCancelledParent(t *testing.T) {
 		t.Fatal("drop did not reach CMS")
 	}
 	// Cleanup must not reset the shared client's canceled context.
-	if _, err := cl.DropMaintenanceTask("other-task"); status.Code(err) != codes.Canceled {
+	if _, err := cl.DropMaintenanceTask("other-task"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("shared context changed: %v", err)
+	}
+}
+
+type batchContextCMS struct {
+	cms.Client
+	ctx      context.Context
+	nextTask cms.MaintenanceTask
+}
+
+func (c *batchContextCMS) SetContext(ctx context.Context) { c.ctx = ctx }
+func (c *batchContextCMS) WithContext(ctx context.Context) cms.Client {
+	clone := *c
+	clone.ctx = ctx
+	return &clone
+}
+func (c *batchContextCMS) CompleteAction(actions []*Ydb_Maintenance.ActionUid) (*Ydb_Maintenance.ManageActionResult, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	result := &Ydb_Maintenance.ManageActionResult{}
+	for _, action := range actions {
+		result.ActionStatuses = append(result.ActionStatuses, &Ydb_Maintenance.ManageActionResult_Status{
+			ActionUid: action,
+			Status:    Ydb.StatusIds_SUCCESS,
+		})
+	}
+	return result, nil
+}
+func (c *batchContextCMS) RefreshMaintenanceTask(string) (cms.MaintenanceTask, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.nextTask, nil
+}
+
+func TestRestartContinuesAfterCompletingBatch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var actions []*Ydb_Maintenance.ActionGroupStates
+	for _, id := range []uint32{1, 2} {
+		actions = append(actions, &Ydb_Maintenance.ActionGroupStates{ActionStates: []*Ydb_Maintenance.ActionState{{
+			ActionUid: &Ydb_Maintenance.ActionUid{TaskUid: "restart", ActionId: strconv.Itoa(int(id))},
+			Status:    Ydb_Maintenance.ActionState_ACTION_STATUS_PERFORMED,
+			Action: &Ydb_Maintenance.Action{Action: &Ydb_Maintenance.Action_LockAction{LockAction: &Ydb_Maintenance.LockAction{
+				Scope: &Ydb_Maintenance.ActionScope{Scope: &Ydb_Maintenance.ActionScope_NodeId{NodeId: id}},
+			}}},
+		}}})
+	}
+	// CMS only permits the second node after the first node's action completes.
+	secondAction := &Ydb_Maintenance.ActionState{
+		ActionUid: actions[1].ActionStates[0].ActionUid,
+		Action:    actions[1].ActionStates[0].Action,
+		Status:    Ydb_Maintenance.ActionState_ACTION_STATUS_PERFORMED,
+	}
+	actions[1].ActionStates[0].Status = Ydb_Maintenance.ActionState_ACTION_STATUS_PENDING
+	c := &batchContextCMS{ctx: ctx, nextTask: &Ydb_Maintenance.MaintenanceTaskResult{
+		TaskUid:           "restart",
+		ActionGroupStates: []*Ydb_Maintenance.ActionGroupStates{{ActionStates: []*Ydb_Maintenance.ActionState{secondAction}}},
+	}}
+	rst := &drainRestarter{}
+	r := &Rolling{
+		cms: c, restarter: rst, logger: zap.NewNop().Sugar(),
+		opts: &RestartOptions{NodesInflight: 1, SuppressCompatibilityCheck: true},
+		state: &state{
+			nodes:              map[uint32]*Ydb_Maintenance.Node{1: {NodeId: 1}, 2: {NodeId: 2}},
+			totalFilteredNodes: 2,
+		},
+	}
+	if err := r.cmsWaitingLoop(ctx, &Ydb_Maintenance.MaintenanceTaskResult{TaskUid: "restart", ActionGroupStates: actions}); err != nil {
+		t.Fatalf("restart did not complete both batches: %v", err)
+	}
+	if rst.calls != 2 || r.state.alreadyRestartedNodes != 2 {
+		t.Fatalf("restarts = %d, completed nodes = %d, want 2", rst.calls, r.state.alreadyRestartedNodes)
 	}
 }
 

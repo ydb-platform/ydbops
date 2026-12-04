@@ -384,10 +384,15 @@ func (c *defaultCMSClient) executeOperation(
 	out proto.Message,
 	method func(context.Context, *grpc.ClientConn) (client.OperationResponse, error),
 ) (*Ydb_Operations.Operation, error) {
-	ctx, cancel := c.credentialsProvider.ContextWithAuth(c.ctx)
-	defer cancel()
-
 	op, err := utils.WrapWithRetries(c.ctx, defaultRetryCount, func() (*Ydb_Operations.Operation, error) {
+		callCtx, cancelTimeout := context.WithTimeout(c.ctx, c.connectionsFactory.CallTimeout())
+		defer cancelTimeout()
+		callCtx, cancel, err := c.credentialsProvider.ContextWithAuth(callCtx)
+		if err != nil {
+			return nil, fmt.Errorf("acquire YDB credentials: %w", err)
+		}
+		defer cancel()
+
 		cc, err := c.connectionsFactory.Create()
 		if err != nil {
 			return nil, err
@@ -395,9 +400,6 @@ func (c *defaultCMSClient) executeOperation(
 		defer func() {
 			_ = cc.Close()
 		}()
-
-		callCtx, cancelTimeout := context.WithTimeout(ctx, c.connectionsFactory.CallTimeout())
-		defer cancelTimeout()
 
 		r, err := method(callCtx, cc)
 		if err != nil {
@@ -409,6 +411,10 @@ func (c *defaultCMSClient) executeOperation(
 		return op, nil
 	})
 	if err != nil {
+		// Normalize gRPC cancellation for callers using errors.Is.
+		if ctxErr := c.ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, err
 	}
 

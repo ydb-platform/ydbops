@@ -454,7 +454,10 @@ func (r *Rolling) processActionGroupStates(ctx context.Context, actions []*Ydb_M
 		return false, err
 	}
 
-	result, err := r.cms.CompleteAction(r.completedActions)
+	// Report completed work even if the restart was interrupted.
+	// This batch's context is cancelled on return; keep the shared client context
+	// intact for subsequent maintenance task refreshes.
+	result, err := r.cms.WithContext(context.WithoutCancel(ctx)).CompleteAction(r.completedActions)
 	if err != nil {
 		r.logger.Warnf("Failed to complete action: %+v", err)
 		return false, nil
