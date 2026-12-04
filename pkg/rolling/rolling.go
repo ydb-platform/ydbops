@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"os/signal"
 	"slices"
 	"sort"
@@ -59,7 +58,8 @@ type state struct {
 }
 
 const (
-	RestartTaskPrefix = "rolling-restart-"
+	RestartTaskPrefix         = "rolling-restart-"
+	maintenanceCleanupTimeout = 30 * time.Second
 )
 
 type Executer interface {
@@ -103,16 +103,11 @@ func (e *executer) Execute() error {
 	defer cancel()
 
 	if e.opts.CleanupOnExit {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
 
 		e.logger.Infof("Set up signal interception for SIGINT and SIGTERM")
-
-		go func() {
-			sig := <-sigCh
-			e.logger.Infof("Received signal: %v, canceling operations", sig)
-			cancel()
-		}()
 	}
 
 	r.cms.SetContext(ctx)
@@ -120,22 +115,7 @@ func (e *executer) Execute() error {
 	e.logger.Info("Start rolling restart")
 	err := r.DoRestart(ctx)
 
-	if errors.Is(err, context.Canceled) && e.opts.CleanupOnExit {
-		// Startup cancellation can leave state unset, so cleanup cannot use it.
-		if r.state == nil {
-			return err
-		}
-		e.logger.Info("Operation was cancelled, cleaning up maintenance tasks")
-		// Cleanup must outlive cancellation; CMS still applies its per-request timeout.
-		r.cms.SetContext(context.WithoutCancel(ctx))
-
-		if cleanupErr := r.cleanupRollingRestart(); cleanupErr != nil {
-			e.logger.Errorf("Failed to cleanup maintenance tasks on signal: %v", cleanupErr)
-		} else {
-			e.logger.Info("Successfully cleaned up maintenance tasks")
-		}
-		return err
-	} else if err != nil {
+	if err != nil {
 		e.logger.Errorf("Failed to complete restart: %+v", err)
 		return err
 	}
@@ -144,7 +124,7 @@ func (e *executer) Execute() error {
 	return nil
 }
 
-func (r *Rolling) DoRestart(ctx context.Context) error {
+func (r *Rolling) DoRestart(ctx context.Context) (err error) {
 	state, err := r.prepareState()
 	if err != nil {
 		return err
@@ -207,8 +187,25 @@ func (r *Rolling) DoRestart(ctx context.Context) error {
 		Priority:         int32(r.opts.Priority),
 		Duration:         r.opts.GetRestartDuration(len(nodesToRestart)),
 		ScopeType:        cms.NodeScope,
+		TaskType:         cms.LockTask,
 		Nodes:            nodesToRestart,
 	}
+
+	// Register cleanup before the RPC: CMS may accept the task even if the
+	// response is lost on cancellation. cmsWaitingLoop joins all workers before
+	// returning, so no node restart is still using this lock when it is dropped.
+	defer func() {
+		if err == nil {
+			return
+		}
+		var drainErr *drainError
+		if !errors.As(err, &drainErr) && !(ctx.Err() != nil && r.opts.CleanupOnExit) {
+			return
+		}
+		if cleanupErr := r.cleanupMaintenanceTask(ctx, taskParams.TaskUID); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
+	}()
 
 	task, err := r.cms.CreateMaintenanceTask(taskParams)
 	if err != nil {
@@ -281,7 +278,11 @@ func (r *Rolling) cmsWaitingLoop(ctx context.Context, task cms.MaintenanceTask) 
 				}
 			}
 
-			if completed := r.processActionGroupStates(ctx, task.GetActionGroupStates()); completed {
+			completed, err := r.processActionGroupStates(ctx, task.GetActionGroupStates())
+			if err != nil {
+				return err
+			}
+			if completed {
 				break
 			}
 		}
@@ -325,19 +326,23 @@ func (r *Rolling) cmsWaitingLoop(ctx context.Context, task cms.MaintenanceTask) 
 	return nil
 }
 
-func (r *Rolling) handleRestartStatus(ctx context.Context, statuses <-chan restartStatus, expectedRestarts int) {
+func (r *Rolling) handleRestartStatus(ctx context.Context, statuses <-chan restartStatus, expectedRestarts int) error {
 	for i := 0; i < expectedRestarts; i++ {
 		select {
 		case <-ctx.Done():
 			// if we caught cancellation here, we will close the done channel of restartHandler as soon as this function
 			// exits, restartHandler will exit as well
-			return
+			return context.Cause(ctx)
 		case st := <-statuses:
 			if st.err == nil {
 				r.atomicRememberComplete(st.as.GetActionUid())
 				continue
 			}
 
+			var drainErr *drainError
+			if errors.As(st.err, &drainErr) {
+				return st.err
+			}
 			retriesUntilNow := r.state.retriesMadeForNode[st.nodeID]
 			r.state.retriesMadeForNode[st.nodeID]++
 
@@ -354,6 +359,7 @@ func (r *Rolling) handleRestartStatus(ctx context.Context, statuses <-chan resta
 			}
 		}
 	}
+	return nil
 }
 
 func (r *Rolling) getPerformedActions(actions []*Ydb_Maintenance.ActionGroupStates) []*Ydb_Maintenance.ActionGroupStates {
@@ -388,10 +394,12 @@ func (r *Rolling) getPerformedActions(actions []*Ydb_Maintenance.ActionGroupStat
 	return performed
 }
 
-func (r *Rolling) processActionGroupStates(ctx context.Context, actions []*Ydb_Maintenance.ActionGroupStates) bool {
+func (r *Rolling) processActionGroupStates(ctx context.Context, actions []*Ydb_Maintenance.ActionGroupStates) (bool, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	performed := r.getPerformedActions(actions)
 	if len(performed) == 0 {
-		return false
+		return false, nil
 	}
 
 	r.logger.Infof("%d ActionGroupStates moved to PERFORMED, will restart now...", len(performed))
@@ -404,7 +412,7 @@ func (r *Rolling) processActionGroupStates(ctx context.Context, actions []*Ydb_M
 	}
 
 	statusCh := make(chan restartStatus, chSize)
-	done := make(chan struct{})
+	done := make(chan error, 1)
 
 	filteredActions := make([]*Ydb_Maintenance.ActionGroupStates, 0, len(performed))
 	expectedRestarts := 0
@@ -432,46 +440,52 @@ func (r *Rolling) processActionGroupStates(ctx context.Context, actions []*Ydb_M
 	}
 
 	go func() {
-		r.handleRestartStatus(ctx, statusCh, expectedRestarts)
-		close(done)
+		err := r.handleRestartStatus(ctx, statusCh, expectedRestarts)
+		if err != nil {
+			cancel(err)
+			err = context.Cause(ctx)
+		}
+		done <- err
 	}()
 
-	r.dispatchActions(ctx, filteredActions, statusCh)
+	r.dispatchActions(ctx, filteredActions, statusCh, cancel)
 
-	<-done
+	if err := <-done; err != nil {
+		return false, err
+	}
 
 	// Report completed work even if the restart was interrupted.
-	r.cms.SetContext(context.WithoutCancel(ctx))
-	defer r.cms.SetContext(ctx)
-	result, err := r.cms.CompleteAction(r.completedActions)
+	// This batch's context is cancelled on return; keep the shared client context
+	// intact for subsequent maintenance task refreshes.
+	result, err := r.cms.WithContext(context.WithoutCancel(ctx)).CompleteAction(r.completedActions)
 	if err != nil {
 		r.logger.Warnf("Failed to complete action: %+v", err)
-		return false
+		return false, nil
 	}
 	r.logCompleteResult(result)
 	r.state.unreportedButFinishedActionIds = []string{}
 
 	restartCompleted := len(actions) == len(result.ActionStatuses)
 
-	return restartCompleted
+	return restartCompleted, nil
 }
 
-func (r *Rolling) dispatchActions(ctx context.Context, actions []*Ydb_Maintenance.ActionGroupStates, statusCh chan restartStatus) {
+func (r *Rolling) dispatchActions(ctx context.Context, actions []*Ydb_Maintenance.ActionGroupStates, statusCh chan restartStatus, cancel context.CancelCauseFunc) {
 	if slices.ContainsFunc(actions, r.isStorageNodeActionGroupState) {
 		r.logger.Debugf("ignoring tenants-inflight. dispatching all storage nodes")
-		r.dispatchAll(ctx, actions, statusCh)
+		r.dispatchAll(ctx, actions, statusCh, cancel)
 
 		return
 	}
 
 	if r.opts.TenantsInflight > 0 {
-		r.dispatchByTenant(ctx, actions, statusCh)
+		r.dispatchByTenant(ctx, actions, statusCh, cancel)
 	} else {
-		r.dispatchAll(ctx, actions, statusCh)
+		r.dispatchAll(ctx, actions, statusCh, cancel)
 	}
 }
 
-func (r *Rolling) dispatchAll(ctx context.Context, actions []*Ydb_Maintenance.ActionGroupStates, statusCh chan restartStatus) {
+func (r *Rolling) dispatchAll(ctx context.Context, actions []*Ydb_Maintenance.ActionGroupStates, statusCh chan restartStatus, cancel context.CancelCauseFunc) {
 	handler := newRestartHandler(
 		ctx,
 		r.logger,
@@ -481,6 +495,9 @@ func (r *Rolling) dispatchAll(ctx context.Context, actions []*Ydb_Maintenance.Ac
 		r.state.nodes,
 		statusCh,
 	)
+	handler.restartNode = func(ctx context.Context, node *Ydb_Maintenance.Node) error {
+		return r.restartNode(ctx, node, cancel)
+	}
 	handler.run()
 
 	for _, gs := range actions {
@@ -490,7 +507,7 @@ func (r *Rolling) dispatchAll(ctx context.Context, actions []*Ydb_Maintenance.Ac
 	handler.stop(true)
 }
 
-func (r *Rolling) dispatchByTenant(ctx context.Context, actions []*Ydb_Maintenance.ActionGroupStates, statusCh chan restartStatus) {
+func (r *Rolling) dispatchByTenant(ctx context.Context, actions []*Ydb_Maintenance.ActionGroupStates, statusCh chan restartStatus, cancel context.CancelCauseFunc) {
 	groups := collections.GroupByFunc(actions, r.getStateNodeTenant)
 
 	sem := make(chan struct{}, r.opts.TenantsInflight)
@@ -520,6 +537,9 @@ func (r *Rolling) dispatchByTenant(ctx context.Context, actions []*Ydb_Maintenan
 				r.state.nodes,
 				statusCh,
 			)
+			handler.restartNode = func(ctx context.Context, node *Ydb_Maintenance.Node) error {
+				return r.restartNode(ctx, node, cancel)
+			}
 			handler.run()
 
 			for _, gs := range actions {
@@ -608,6 +628,17 @@ func (r *Rolling) cleanupRollingRestart() error {
 		if err != nil {
 			return fmt.Errorf("failed to drop maintenance task: %w", err)
 		}
+	}
+	return nil
+}
+
+// Cleanup must outlive cancellation of the restart, but remain bounded. Drop
+// only the owned task rather than listing and deleting other maintenance work.
+func (r *Rolling) cleanupMaintenanceTask(ctx context.Context, taskID string) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), maintenanceCleanupTimeout)
+	defer cancel()
+	if _, err := r.cms.WithContext(cleanupCtx).DropMaintenanceTask(taskID); err != nil {
+		return fmt.Errorf("failed to drop maintenance task %s: %w", taskID, err)
 	}
 	return nil
 }

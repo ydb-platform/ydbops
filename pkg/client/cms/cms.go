@@ -48,6 +48,7 @@ type Client interface {
 	Maintenance
 
 	SetContext(ctx context.Context)
+	WithContext(ctx context.Context) Client
 	Close() error
 }
 
@@ -69,6 +70,13 @@ func NewCMSClient(
 		connectionsFactory:  connectionsFactory,
 		credentialsProvider: cp,
 	}
+}
+
+// WithContext returns a copy so concurrent node drains have independent deadlines.
+func (c *defaultCMSClient) WithContext(ctx context.Context) Client {
+	clone := *c
+	clone.ctx = ctx
+	return &clone
 }
 
 func (c *defaultCMSClient) SetContext(ctx context.Context) {
@@ -148,17 +156,24 @@ func (c *defaultCMSClient) MaintenanceTasks(userSID string) ([]MaintenanceTask, 
 
 func (c *defaultCMSClient) GetMaintenanceTask(taskID string) (MaintenanceTask, error) {
 	result := Ydb_Maintenance.GetMaintenanceTaskResult{}
-	c.logger.Debug("Invoke GetMaintenanceTask method")
+	var lastResponse *Ydb_Maintenance.GetMaintenanceTaskResponse
+	c.logger.Debugf("Invoke GetMaintenanceTask method for task %s", taskID)
 	_, err := c.executeMaintenanceOperation(&result,
 		func(ctx context.Context, cl Ydb_Maintenance_V1.MaintenanceServiceClient) (client.OperationResponse, error) {
-			return cl.GetMaintenanceTask(ctx, &Ydb_Maintenance.GetMaintenanceTaskRequest{
-				OperationParams: c.connectionsFactory.OperationParams(),
-				TaskUid:         taskID,
+			response, err := cl.GetMaintenanceTask(ctx, &Ydb_Maintenance.GetMaintenanceTaskRequest{
+				TaskUid: taskID,
 			})
+			if response != nil {
+				lastResponse = response
+			}
+			return response, err
 		},
 	)
 	if err != nil {
-		return nil, err
+		if lastResponse != nil {
+			return nil, fmt.Errorf("GetMaintenanceTask for task %s failed: %w; last received response: %s", taskID, err, lastResponse)
+		}
+		return nil, fmt.Errorf("GetMaintenanceTask for task %s failed: %w; no response received", taskID, err)
 	}
 
 	return &maintenanceTaskResult{
@@ -169,23 +184,38 @@ func (c *defaultCMSClient) GetMaintenanceTask(taskID string) (MaintenanceTask, e
 
 func wrapSingleScopeInActionGroup(
 	scope *Ydb_Maintenance.ActionScope,
+	taskType MaintenanceTaskType,
 	duration *durationpb.Duration,
-) *Ydb_Maintenance.ActionGroup {
-	return &Ydb_Maintenance.ActionGroup{
-		Actions: []*Ydb_Maintenance.Action{
-			{
-				Action: &Ydb_Maintenance.Action_LockAction{
-					LockAction: &Ydb_Maintenance.LockAction{
-						Scope:    scope,
-						Duration: duration,
-					},
+) (*Ydb_Maintenance.ActionGroup, error) {
+	var action *Ydb_Maintenance.Action
+	switch taskType {
+	case LockTask:
+		action = &Ydb_Maintenance.Action{
+			Action: &Ydb_Maintenance.Action_LockAction{
+				LockAction: &Ydb_Maintenance.LockAction{
+					Scope:    scope,
+					Duration: duration,
 				},
 			},
-		},
+		}
+	case DrainTask:
+		action = &Ydb_Maintenance.Action{
+			Action: &Ydb_Maintenance.Action_DrainAction{
+				DrainAction: &Ydb_Maintenance.DrainAction{
+					Scope: scope,
+				},
+			},
+		}
+	default:
+		return nil, invalidMaintenanceTaskType(taskType)
 	}
+
+	return &Ydb_Maintenance.ActionGroup{
+		Actions: []*Ydb_Maintenance.Action{action},
+	}, nil
 }
 
-func actionGroupsFromNodes(params MaintenanceTaskParams) []*Ydb_Maintenance.ActionGroup {
+func actionGroupsFromNodes(params MaintenanceTaskParams) ([]*Ydb_Maintenance.ActionGroup, error) {
 	ags := make([]*Ydb_Maintenance.ActionGroup, 0, len(params.Nodes))
 
 	for _, node := range params.Nodes {
@@ -195,13 +225,17 @@ func actionGroupsFromNodes(params MaintenanceTaskParams) []*Ydb_Maintenance.Acti
 			},
 		}
 
-		ags = append(ags, wrapSingleScopeInActionGroup(scope, params.Duration))
+		group, err := wrapSingleScopeInActionGroup(scope, params.TaskType, params.Duration)
+		if err != nil {
+			return nil, err
+		}
+		ags = append(ags, group)
 	}
 
-	return ags
+	return ags, nil
 }
 
-func actionGroupsFromHosts(params MaintenanceTaskParams) []*Ydb_Maintenance.ActionGroup {
+func actionGroupsFromHosts(params MaintenanceTaskParams) ([]*Ydb_Maintenance.ActionGroup, error) {
 	ags := make([]*Ydb_Maintenance.ActionGroup, 0, len(params.Hosts))
 
 	for _, hostFQDN := range params.Hosts {
@@ -211,15 +245,35 @@ func actionGroupsFromHosts(params MaintenanceTaskParams) []*Ydb_Maintenance.Acti
 			},
 		}
 
-		ags = append(ags, wrapSingleScopeInActionGroup(scope, params.Duration))
+		group, err := wrapSingleScopeInActionGroup(scope, params.TaskType, params.Duration)
+		if err != nil {
+			return nil, err
+		}
+		ags = append(ags, group)
 	}
 
-	return ags
+	return ags, nil
+}
+
+func invalidMaintenanceTaskType(taskType MaintenanceTaskType) error {
+	return fmt.Errorf("specified invalid maintenance task type: %d. Available choices: lock, drain", taskType)
+}
+
+func validateMaintenanceTaskType(taskType MaintenanceTaskType) error {
+	switch taskType {
+	case LockTask, DrainTask:
+		return nil
+	default:
+		return invalidMaintenanceTaskType(taskType)
+	}
 }
 
 func (c *defaultCMSClient) CreateMaintenanceTask(params MaintenanceTaskParams) (MaintenanceTask, error) {
+	if err := validateMaintenanceTaskType(params.TaskType); err != nil {
+		return nil, err
+	}
+
 	request := &Ydb_Maintenance.CreateMaintenanceTaskRequest{
-		OperationParams: c.connectionsFactory.OperationParams(),
 		TaskOptions: &Ydb_Maintenance.MaintenanceTaskOptions{
 			TaskUid:          params.TaskUID,
 			AvailabilityMode: params.AvailabilityMode,
@@ -227,16 +281,23 @@ func (c *defaultCMSClient) CreateMaintenanceTask(params MaintenanceTaskParams) (
 			Description:      "Rolling restart maintenance task",
 		},
 	}
+	if params.TaskType != DrainTask {
+		request.OperationParams = c.connectionsFactory.OperationParams()
+	}
 
+	var err error
 	if params.ScopeType == NodeScope {
-		request.ActionGroups = actionGroupsFromNodes(params)
+		request.ActionGroups, err = actionGroupsFromNodes(params)
 	} else { // HostScope
-		request.ActionGroups = actionGroupsFromHosts(params)
+		request.ActionGroups, err = actionGroupsFromHosts(params)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	result := &Ydb_Maintenance.MaintenanceTaskResult{}
 	c.logger.Debug("Invoke CreateMaintenanceTask method")
-	_, err := c.executeMaintenanceOperation(result,
+	_, err = c.executeMaintenanceOperation(result,
 		func(ctx context.Context, cl Ydb_Maintenance_V1.MaintenanceServiceClient) (client.OperationResponse, error) {
 			return cl.CreateMaintenanceTask(ctx, request)
 		},
