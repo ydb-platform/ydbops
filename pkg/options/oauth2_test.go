@@ -107,7 +107,7 @@ profiles:
     oauth2-subject-token-type: urn:example:identity
     oauth2-actor-token-file: /var/run/projected/token
     oauth2-actor-token-type: urn:example:assertion
-`), 0o600)).To(Succeed())
+`), 0600)).To(Succeed())
 	g.Expect(fs.Parse([]string{"--oauth2-token-endpoint", "https://override.example/token"})).To(Succeed())
 	g.Expect(profile.FillDefaultsFromActiveProfile(path, "")).To(Succeed())
 	g.Expect(opts.Validate()).To(Succeed())
