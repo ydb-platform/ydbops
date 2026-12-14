@@ -50,7 +50,7 @@ var _ = Describe("Test Maintenance", func() {
 								Description:      "Rolling restart maintenance task",
 								AvailabilityMode: Ydb_Maintenance.AvailabilityMode_AVAILABILITY_MODE_STRONG,
 							},
-							ActionGroups: mock.MakeActionGroupsFromHostFQDNsFixedDuration(time.Second * 180, "ydb-1.ydb.tech", "ydb-2.ydb.tech"),
+							ActionGroups: mock.MakeActionGroupsFromHostFQDNsFixedDuration(time.Second*180, "ydb-1.ydb.tech", "ydb-2.ydb.tech"),
 						},
 					},
 					expectedOutputRegexps: []string{
@@ -238,7 +238,7 @@ var _ = Describe("Test Maintenance", func() {
 								Description:      "Rolling restart maintenance task",
 								AvailabilityMode: Ydb_Maintenance.AvailabilityMode_AVAILABILITY_MODE_STRONG,
 							},
-							ActionGroups: mock.MakeActionGroupsFromNodesIdsFixedDuration(time.Second * 180, 1, 2),
+							ActionGroups: mock.MakeActionGroupsFromNodesIdsFixedDuration(time.Second*180, 1, 2),
 						},
 					},
 					expectedOutputRegexps: []string{

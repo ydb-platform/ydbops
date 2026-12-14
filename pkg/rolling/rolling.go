@@ -114,7 +114,6 @@ func (e *executer) Execute() error {
 
 	e.logger.Info("Start rolling restart")
 	err := r.DoRestart(ctx)
-
 	if err != nil {
 		e.logger.Errorf("Failed to complete restart: %+v", err)
 		return err
@@ -135,32 +134,10 @@ func (r *Rolling) DoRestart(ctx context.Context) (err error) {
 		return err
 	}
 
-	nodeIds, errIds := utils.GetNodeIds(r.opts.Hosts)
-	nodeFQDNs, errFqdns := utils.GetNodeFQDNs(r.opts.Hosts)
-	if errIds != nil && errFqdns != nil {
-		return fmt.Errorf(
-			"TODO parsing both in id mode and in fqdn mode failed: (%w), (%w)",
-			errIds,
-			errFqdns,
-		)
+	nodesToRestart, err := r.selectNodesForRestart()
+	if err != nil {
+		return err
 	}
-
-	nodesToRestart := r.restarter.Filter(
-		restarters.FilterNodeParams{
-			SelectedTenants:     r.opts.TenantList,
-			SelectedNodeIds:     nodeIds,
-			SelectedHosts:       nodeFQDNs,
-			SelectedDatacenters: r.opts.Datacenters,
-			StartedTime:         r.opts.StartedTime,
-			Version:             r.opts.VersionSpec,
-			ExcludeHosts:        r.opts.ExcludeHosts,
-			MaxStaticNodeID:     uint32(r.opts.MaxStaticNodeID),
-		},
-		restarters.ClusterNodesInfo{
-			TenantToNodeIds: r.state.tenantNameToNodeIds,
-			AllNodes:        collections.Values(r.state.nodes),
-		},
-	)
 
 	nodesToRestart = r.orderNodesForRestart(nodesToRestart)
 
@@ -199,7 +176,7 @@ func (r *Rolling) DoRestart(ctx context.Context) (err error) {
 			return
 		}
 		var drainErr *drainError
-		if !errors.As(err, &drainErr) && !(ctx.Err() != nil && r.opts.CleanupOnExit) {
+		if !errors.As(err, &drainErr) && (ctx.Err() == nil || !r.opts.CleanupOnExit) {
 			return
 		}
 		if cleanupErr := r.cleanupMaintenanceTask(ctx, taskParams.TaskUID); cleanupErr != nil {
@@ -215,6 +192,35 @@ func (r *Rolling) DoRestart(ctx context.Context) (err error) {
 	r.state.totalFilteredNodes = len(nodesToRestart)
 
 	return r.cmsWaitingLoop(ctx, task)
+}
+
+func (r *Rolling) selectNodesForRestart() ([]*Ydb_Maintenance.Node, error) {
+	nodeIds, errIds := utils.GetNodeIds(r.opts.Hosts)
+	nodeFQDNs, errFqdns := utils.GetNodeFQDNs(r.opts.Hosts)
+	if errIds != nil && errFqdns != nil {
+		return nil, fmt.Errorf(
+			"TODO parsing both in id mode and in fqdn mode failed: (%w), (%w)",
+			errIds,
+			errFqdns,
+		)
+	}
+
+	return r.restarter.Filter(
+		restarters.FilterNodeParams{
+			SelectedTenants:     r.opts.TenantList,
+			SelectedNodeIds:     nodeIds,
+			SelectedHosts:       nodeFQDNs,
+			SelectedDatacenters: r.opts.Datacenters,
+			StartedTime:         r.opts.StartedTime,
+			Version:             r.opts.VersionSpec,
+			ExcludeHosts:        r.opts.ExcludeHosts,
+			MaxStaticNodeID:     uint32(r.opts.MaxStaticNodeID),
+		},
+		restarters.ClusterNodesInfo{
+			TenantToNodeIds: r.state.tenantNameToNodeIds,
+			AllNodes:        collections.Values(r.state.nodes),
+		},
+	), nil
 }
 
 func (r *Rolling) orderNodesForRestart(nodes []*Ydb_Maintenance.Node) []*Ydb_Maintenance.Node {
@@ -256,31 +262,24 @@ func orderTenantNodesRoundRobin(nodes []*Ydb_Maintenance.Node) []*Ydb_Maintenanc
 
 func (r *Rolling) cmsWaitingLoop(ctx context.Context, task cms.MaintenanceTask) error {
 	var (
-		err          error
-		delay        time.Duration
-		taskID       = task.GetTaskUid()
-		defaultDelay = time.Duration(r.opts.CMSQueryInterval) * time.Second
+		err    error
+		taskID = task.GetTaskUid()
+		delay  = time.Duration(r.opts.CMSQueryInterval) * time.Second
 	)
 
 	r.logger.Infof("Maintenance task %v, processing loop started", taskID)
 	for {
-		delay = defaultDelay
-
 		if task != nil {
 			r.logTask(task)
 
 			if task.GetRetryAfter() != nil {
 				retryTime := task.GetRetryAfter().AsTime()
 				r.logger.Debugf("Task has retry after attribute: %s", retryTime.Format(time.DateTime))
-
-				if retryDelay := retryTime.Sub(time.Now().UTC()); defaultDelay < retryDelay {
-					delay = defaultDelay
-				}
 			}
 
-			completed, err := r.processActionGroupStates(ctx, task.GetActionGroupStates())
-			if err != nil {
-				return err
+			completed, processErr := r.processActionGroupStates(ctx, task.GetActionGroupStates())
+			if processErr != nil {
+				return processErr
 			}
 			if completed {
 				break
@@ -454,20 +453,23 @@ func (r *Rolling) processActionGroupStates(ctx context.Context, actions []*Ydb_M
 		return false, err
 	}
 
+	return r.completeRestartActions(ctx, len(actions)), nil
+}
+
+func (r *Rolling) completeRestartActions(ctx context.Context, actionCount int) bool {
 	// Report completed work even if the restart was interrupted.
-	// This batch's context is cancelled on return; keep the shared client context
-	// intact for subsequent maintenance task refreshes.
+	// Keep the shared client context intact for subsequent maintenance task refreshes.
 	result, err := r.cms.WithContext(context.WithoutCancel(ctx)).CompleteAction(r.completedActions)
 	if err != nil {
 		r.logger.Warnf("Failed to complete action: %+v", err)
-		return false, nil
+		return false
 	}
 	r.logCompleteResult(result)
 	r.state.unreportedButFinishedActionIds = []string{}
 
-	restartCompleted := len(actions) == len(result.ActionStatuses)
+	restartCompleted := actionCount == len(result.ActionStatuses)
 
-	return restartCompleted, nil
+	return restartCompleted
 }
 
 func (r *Rolling) dispatchActions(ctx context.Context, actions []*Ydb_Maintenance.ActionGroupStates, statusCh chan restartStatus, cancel context.CancelCauseFunc) {

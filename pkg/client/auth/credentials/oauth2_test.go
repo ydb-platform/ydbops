@@ -40,7 +40,7 @@ func TestOAuth2ExchangeAndCache(t *testing.T) {
 		t.Run(source, func(t *testing.T) {
 			g := NewWithT(t)
 			path := filepath.Join(t.TempDir(), "token")
-			g.Expect(os.WriteFile(path, []byte(" workload-jwt\n"), 0600)).To(Succeed())
+			g.Expect(os.WriteFile(path, []byte(" workload-jwt\n"), 0o600)).To(Succeed())
 			var calls atomic.Int32
 			server := tokenServer(t, func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
@@ -127,7 +127,7 @@ func TestOAuth2Rotation(t *testing.T) {
 				first = filepath.Join(dir, "first")
 				g.Expect(os.Symlink(first, path)).To(Succeed())
 			}
-			g.Expect(os.WriteFile(first, []byte("first-jwt"), 0600)).To(Succeed())
+			g.Expect(os.WriteFile(first, []byte("first-jwt"), 0o600)).To(Succeed())
 			var calls atomic.Int32
 			server := tokenServer(t, func(w http.ResponseWriter, r *http.Request) {
 				n := calls.Add(1)
@@ -157,7 +157,7 @@ func TestOAuth2Rotation(t *testing.T) {
 			token, err := p.GetToken(context.Background())
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(token).To(Equal("Bearer ticket-1"))
-			g.Expect(os.WriteFile(second, []byte("second-jwt"), 0600)).To(Succeed())
+			g.Expect(os.WriteFile(second, []byte("second-jwt"), 0o600)).To(Succeed())
 			if symlink {
 				next := filepath.Join(dir, "next-link")
 				g.Expect(os.Symlink(second, next)).To(Succeed())
@@ -271,7 +271,7 @@ func TestOAuth2AcquisitionErrors(t *testing.T) {
 		g.Expect(err).NotTo(HaveOccurred())
 		_, err = p.GetToken(context.Background())
 		g.Expect(err).To(MatchError(ContainSubstring("read OAuth2 token file")))
-		g.Expect(os.WriteFile(path, []byte(" \n"), 0600)).To(Succeed())
+		g.Expect(os.WriteFile(path, []byte(" \n"), 0o600)).To(Succeed())
 		_, err = p.GetToken(context.Background())
 		g.Expect(err).To(MatchError(ContainSubstring("is empty")))
 		g.Expect(calls.Load()).To(BeZero())
@@ -282,7 +282,7 @@ func TestOAuth2AcquisitionErrors(t *testing.T) {
 			_, _ = fmt.Fprint(w, `{"access_token":"ticket","token_type":"Bearer","expires_in":1}`)
 		})
 		path := filepath.Join(t.TempDir(), "token")
-		g.Expect(os.WriteFile(path, []byte("jwt"), 0600)).To(Succeed())
+		g.Expect(os.WriteFile(path, []byte("jwt"), 0o600)).To(Succeed())
 		p, err := NewOAuth2TokenExchange(options.AuthOAuth2TokenExchange{TokenEndpoint: server.URL, SubjectTokenFile: path})
 		g.Expect(err).NotTo(HaveOccurred())
 		_, err = p.GetToken(context.Background())

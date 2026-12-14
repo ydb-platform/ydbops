@@ -51,6 +51,7 @@ func (c *cleanupCMS) WithContext(ctx context.Context) cms.Client {
 	clone.ctx = ctx
 	return &clone
 }
+
 func (c *cleanupCMS) Nodes() ([]*Ydb_Maintenance.Node, error) {
 	return []*Ydb_Maintenance.Node{{NodeId: 1, State: Ydb_Maintenance.ItemState_ITEM_STATE_UP}}, nil
 }
@@ -58,10 +59,12 @@ func (c *cleanupCMS) Tenants() ([]string, error) { return nil, nil }
 func (c *cleanupCMS) GetMaintenanceTask(string) (cms.MaintenanceTask, error) {
 	return &Ydb_Maintenance.MaintenanceTaskResult{}, c.ctx.Err()
 }
+
 func (c *cleanupCMS) MaintenanceTasks(string) ([]cms.MaintenanceTask, error) {
 	// The initial cleanup runs before this restart owns any tasks.
 	return nil, nil
 }
+
 func (c *cleanupCMS) CreateMaintenanceTask(p cms.MaintenanceTaskParams) (cms.MaintenanceTask, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -82,6 +85,7 @@ func (c *cleanupCMS) CreateMaintenanceTask(p cms.MaintenanceTaskParams) (cms.Mai
 	}}}}
 	return task, nil
 }
+
 func (c *cleanupCMS) DropMaintenanceTask(id string) (string, error) {
 	if err := c.ctx.Err(); err != nil {
 		return "", err
@@ -108,6 +112,7 @@ type cleanupRestarter struct{ restarters.Restarter }
 func (cleanupRestarter) Filter(_ restarters.FilterNodeParams, c restarters.ClusterNodesInfo) []*Ydb_Maintenance.Node {
 	return c.AllNodes
 }
+
 func (cleanupRestarter) RestartNode(*Ydb_Maintenance.Node) error {
 	panic("must not restart after drain failure")
 }
@@ -242,6 +247,7 @@ func (c *batchContextCMS) WithContext(ctx context.Context) cms.Client {
 	clone.ctx = ctx
 	return &clone
 }
+
 func (c *batchContextCMS) CompleteAction(actions []*Ydb_Maintenance.ActionUid) (*Ydb_Maintenance.ManageActionResult, error) {
 	if err := c.ctx.Err(); err != nil {
 		return nil, err
@@ -255,6 +261,7 @@ func (c *batchContextCMS) CompleteAction(actions []*Ydb_Maintenance.ActionUid) (
 	}
 	return result, nil
 }
+
 func (c *batchContextCMS) RefreshMaintenanceTask(string) (cms.MaintenanceTask, error) {
 	if err := c.ctx.Err(); err != nil {
 		return nil, err

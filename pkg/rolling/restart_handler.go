@@ -47,59 +47,61 @@ func (rh *restartHandler) push(state *Ydb_Maintenance.ActionGroupStates) {
 func (rh *restartHandler) run() {
 	for i := 0; i < rh.nodesInflight; i++ {
 		rh.wg.Add(1)
-		go func() {
-			defer rh.wg.Done()
+		go rh.runWorker()
+	}
+}
 
-			for {
-				select {
-				case <-rh.ctx.Done():
-					return
-				case gs, ok := <-rh.queue:
-					if !ok {
-						return
-					}
+func (rh *restartHandler) runWorker() {
+	defer rh.wg.Done()
 
-					as := gs.ActionStates[0]
-					lock := as.Action.GetLockAction()
-					if lock == nil {
-						panic(fmt.Sprintf("unexpected non-lock action type in restartHandler: %v", as.Action))
-					}
-					node := rh.nodes[lock.Scope.GetNodeId()]
-
-					rh.logger.Debugf("Restart node with id: %d", node.GetNodeId())
-
-					if rh.ctx.Err() != nil {
-						return
-					}
-					var err error
-					if rh.restartNode != nil {
-						err = rh.restartNode(rh.ctx, node)
-					} else {
-						err = rh.restarter.RestartNode(node)
-					}
-					select {
-					case <-rh.ctx.Done():
-						return
-					case rh.statusCh <- restartStatus{
-						nodeID: lock.Scope.GetNodeId(),
-						as:     as,
-						err:    err,
-					}:
-					}
-
-					var drainErr *drainError
-					if errors.As(err, &drainErr) {
-						return
-					}
-					select {
-					case <-rh.ctx.Done():
-						return
-					case <-time.After(rh.delayBetweenRestarts):
-						continue
-					}
-				}
+	for {
+		select {
+		case <-rh.ctx.Done():
+			return
+		case gs, ok := <-rh.queue:
+			if !ok {
+				return
 			}
-		}()
+
+			as := gs.ActionStates[0]
+			lock := as.Action.GetLockAction()
+			if lock == nil {
+				panic(fmt.Sprintf("unexpected non-lock action type in restartHandler: %v", as.Action))
+			}
+			node := rh.nodes[lock.Scope.GetNodeId()]
+
+			rh.logger.Debugf("Restart node with id: %d", node.GetNodeId())
+
+			if rh.ctx.Err() != nil {
+				return
+			}
+			var err error
+			if rh.restartNode != nil {
+				err = rh.restartNode(rh.ctx, node)
+			} else {
+				err = rh.restarter.RestartNode(node)
+			}
+			select {
+			case <-rh.ctx.Done():
+				return
+			case rh.statusCh <- restartStatus{
+				nodeID: lock.Scope.GetNodeId(),
+				as:     as,
+				err:    err,
+			}:
+			}
+
+			var drainErr *drainError
+			if errors.As(err, &drainErr) {
+				return
+			}
+			select {
+			case <-rh.ctx.Done():
+				return
+			case <-time.After(rh.delayBetweenRestarts):
+				continue
+			}
+		}
 	}
 }
 
