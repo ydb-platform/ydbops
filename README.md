@@ -78,8 +78,6 @@ ydbops restart --tenant \
   --tenants-inflight 2
 ```
 
----
-
 ##### Authenticate with federated credentials
 
 Exchange a workload JWT for a YDB ticket using a target identity. Tickets are cached and refreshed automatically.
@@ -92,6 +90,32 @@ ydbops --endpoint grpcs://<cluster-fqdn>:2135 \
   --oauth2-actor-token-file /path/to/token \
   maintenance list
 ```
+
+---
+
+## Drain before restart
+
+`ydbops restart --with-drain` creates a separate CMS drain task for each node
+before restarting it and polls `Ydb.Maintenance.V1.MaintenanceService/GetMaintenanceTask`
+until the drain action reaches `ACTION_STATUS_PERFORMED`.
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--with-drain` | bool | `false` | Drain each node before restarting it. |
+| `--drain-wait-timeout` | duration | `15m` | Maximum drain wait, e.g. `5s`, `10m`, `3h`. |
+| `--drain-wait-timeout-action` | string | `stop` | `stop` returns an error and stops the restart; `force` logs a warning and continues after a drain timeout. |
+
+```bash
+ydbops restart --with-drain --drain-wait-timeout 10m --drain-wait-timeout-action force
+```
+
+Transient `GetMaintenanceTask` errors (gRPC `Unavailable`/`DeadlineExceeded` or
+CMS `UNAVAILABLE`) are retried until the original `--drain-wait-timeout` expires.
+At that deadline, `stop` returns an error; `force` logs a warning and restarts the
+node even if drain completion could not be confirmed. Permanent status errors,
+including `NOT_FOUND` and `UNAUTHORIZED`, stop the operation immediately even with
+`force`. Cancellation also stops the operation. Drain tasks are removed after the
+node restart or when draining fails.
 
 ## For developers:
 
