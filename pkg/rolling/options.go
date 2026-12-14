@@ -84,9 +84,9 @@ func (o *RestartOptions) Validate() error {
 
 func (o *RestartOptions) DefineFlags(fs *pflag.FlagSet) {
 	o.TargetingOptions.DefineFlags(fs)
-	fs.BoolVar(&o.WithDrain, "with-drain", false, "Before restarting a node, create a separate CMS drain task so tablets move away from it.")
-	fs.DurationVar(&o.DrainWaitTimeout, "drain-wait-timeout", DefaultDrainWaitTimeout, "How long to wait for a node drain to finish before applying --drain-wait-timeout-action. Examples: 5s, 10m, 3h.")
-	fs.StringVar(&o.DrainWaitTimeoutAction, "drain-wait-timeout-action", DrainWaitTimeoutActionStop, "What to do when --drain-wait-timeout is exceeded: stop returns an error; force logs a warning and continues the restart.")
+	fs.BoolVar(&o.WithDrain, "with-drain", false, "Before restarting a node, create a separate CMS drain task so tablets move away from it. Default: false.")
+	fs.DurationVar(&o.DrainWaitTimeout, "drain-wait-timeout", DefaultDrainWaitTimeout, "How long to wait for a node drain to finish before applying --drain-wait-timeout-action. Examples: 5s, 10m, 3h. Default: 15m.")
+	fs.StringVar(&o.DrainWaitTimeoutAction, "drain-wait-timeout-action", DrainWaitTimeoutActionStop, "What to do when --drain-wait-timeout is exceeded: stop returns an error; force logs a warning and continues the restart. Default: stop.")
 
 	fs.StringVar(&o.CustomSystemdUnitName, "systemd-unit", "", "Specify custom systemd unit name to restart")
 
