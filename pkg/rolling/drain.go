@@ -21,15 +21,19 @@ type drainError struct{ err error }
 func (e *drainError) Error() string { return e.err.Error() }
 func (e *drainError) Unwrap() error { return e.err }
 
-func (r *Rolling) restartNode(ctx context.Context, node *Ydb_Maintenance.Node, cancel context.CancelCauseFunc) error {
+func (r *Rolling) restartNode(ctx context.Context, node *Ydb_Maintenance.Node, cancel context.CancelCauseFunc) (err error) {
 	if r.opts.WithDrain {
 		taskID := r.state.restartTaskUID + "-drain-" + uuid.NewString()
 		// Keep the drain task until RestartNode returns. Also clean up after failed or
 		// cancelled creation: CMS may have accepted the request before the RPC failed.
 		defer func() {
 			r.logger.Debugf("Dropping drain task %s for node %d", taskID, node.NodeId)
-			if err := r.cleanupMaintenanceTask(ctx, taskID); err != nil {
-				r.logger.Warnf("Failed to drop drain task %s for node %d: %v", taskID, node.NodeId, err)
+			if cleanupErr := r.cleanupMaintenanceTask(ctx, taskID); cleanupErr != nil {
+				r.logger.Errorf("Failed to drop drain task %s for node %d: %v", taskID, node.NodeId, cleanupErr)
+				err = &drainError{errors.Join(err, cleanupErr)}
+				if cancel != nil {
+					cancel(err)
+				}
 				return
 			}
 			r.logger.Debugf("Dropped drain task %s for node %d", taskID, node.NodeId)

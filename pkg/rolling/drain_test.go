@@ -64,6 +64,7 @@ type drainRestarter struct {
 	restarters.Restarter
 	calls  int
 	before func()
+	err    error
 }
 
 func (r *drainRestarter) RestartNode(*Ydb_Maintenance.Node) error {
@@ -71,7 +72,7 @@ func (r *drainRestarter) RestartNode(*Ydb_Maintenance.Node) error {
 		r.before()
 	}
 	r.calls++
-	return nil
+	return r.err
 }
 
 func TestDrainRestart(t *testing.T) {
