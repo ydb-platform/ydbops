@@ -3,16 +3,22 @@ package rolling
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/ydb-platform/ydb-go-genproto/draft/protos/Ydb_Maintenance"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Operations"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ydb-platform/ydbops/pkg/client/cms"
 	"github.com/ydb-platform/ydbops/pkg/rolling/restarters"
+	"github.com/ydb-platform/ydbops/pkg/utils"
 )
 
 type drainCMS struct {
@@ -84,8 +90,10 @@ func TestDrainRestart(t *testing.T) {
 		{name: "in progress stop", action: "stop", status: Ydb_Maintenance.ActionState_ACTION_STATUS_IN_PROGRESS, wantErr: true},
 		{name: "timeout force", action: "force", wantCalls: 1, wantWarnings: 1},
 		{name: "CMS error is not forced", action: "force", createErr: errors.New("CMS unavailable"), wantErr: true},
-		{name: "Get errors reach force timeout", action: "force", getErr: errors.New("CMS unavailable"), wantCalls: 1, wantWarnings: 2},
-		{name: "Get errors reach stop timeout", action: "stop", getErr: errors.New("CMS unavailable"), wantErr: true, wantWarnings: 1},
+		{name: "Get errors reach force timeout", action: "force", getErr: status.Error(codes.Unavailable, "CMS unavailable"), wantCalls: 1, wantWarnings: 2},
+		{name: "Get errors reach stop timeout", action: "stop", getErr: status.Error(codes.Unavailable, "CMS unavailable"), wantErr: true, wantWarnings: 1},
+		{name: "Get RPC deadline reaches force timeout", action: "force", getErr: status.Error(codes.DeadlineExceeded, "RPC timed out"), wantCalls: 1, wantWarnings: 2},
+		{name: "Get CMS unavailable reaches force timeout", action: "force", getErr: &cms.OperationError{Operation: &Ydb_Operations.Operation{Status: Ydb.StatusIds_UNAVAILABLE}}, wantCalls: 1, wantWarnings: 2},
 		{name: "cancellation is not forced", action: "force", cancel: true, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -174,11 +182,14 @@ func TestDrainFlags(t *testing.T) {
 }
 
 func TestDrainWaitsForGetPerformed(t *testing.T) {
+	_, exhaustedErr := utils.WrapWithRetries(context.Background(), 1, func() (*Ydb_Operations.Operation, error) {
+		return &Ydb_Operations.Operation{Status: Ydb.StatusIds_UNAVAILABLE}, nil
+	})
 	responses := []struct {
 		status Ydb_Maintenance.ActionState_ActionStatus
 		err    error
 	}{
-		{err: errors.New("GetMaintenanceTask internal retries exhausted")},
+		{err: fmt.Errorf("GetMaintenanceTask: %w", exhaustedErr)},
 		{status: Ydb_Maintenance.ActionState_ACTION_STATUS_PENDING},
 		{status: Ydb_Maintenance.ActionState_ACTION_STATUS_IN_PROGRESS},
 		{status: Ydb_Maintenance.ActionState_ACTION_STATUS_PERFORMED},
@@ -245,14 +256,14 @@ func TestDrainWaitsForGetPerformed(t *testing.T) {
 
 func TestDrainGetDeadline(t *testing.T) {
 	for _, tc := range []struct {
-		name, action                 string
-		permanentError, parentCancel bool
+		name, action                           string
+		persistentTransientError, parentCancel bool
 	}{
 		{name: "hanging Get stop", action: DrainWaitTimeoutActionStop},
 		{name: "hanging Get force", action: DrainWaitTimeoutActionForce},
-		{name: "Get errors stop", action: DrainWaitTimeoutActionStop, permanentError: true},
-		{name: "Get errors force", action: DrainWaitTimeoutActionForce, permanentError: true},
-		{name: "cancel while retrying Get", action: DrainWaitTimeoutActionForce, permanentError: true, parentCancel: true},
+		{name: "Get errors stop", action: DrainWaitTimeoutActionStop, persistentTransientError: true},
+		{name: "Get errors force", action: DrainWaitTimeoutActionForce, persistentTransientError: true},
+		{name: "cancel while retrying Get", action: DrainWaitTimeoutActionForce, persistentTransientError: true, parentCancel: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancelCause(context.Background())
@@ -267,8 +278,8 @@ func TestDrainGetDeadline(t *testing.T) {
 						timer := time.AfterFunc(10*time.Millisecond, func() { cancel(context.Canceled) })
 						t.Cleanup(func() { timer.Stop() })
 					}
-					if tc.permanentError {
-						return nil, errors.New("GetMaintenanceTask retries exhausted")
+					if tc.persistentTransientError {
+						return nil, status.Error(codes.Unavailable, "GetMaintenanceTask retries exhausted")
 					}
 					<-ctx.Done()
 					return nil, ctx.Err()
@@ -300,6 +311,46 @@ func TestDrainGetDeadline(t *testing.T) {
 				t.Fatalf("queried=%v dropped=%v", queried, dropped)
 			}
 		})
+	}
+}
+
+func TestDrainPermanentGetError(t *testing.T) {
+	for name, getErr := range map[string]error{
+		"CMS NOT_FOUND":         &cms.OperationError{Operation: &Ydb_Operations.Operation{Status: Ydb.StatusIds_NOT_FOUND}},
+		"CMS UNAUTHORIZED":      &cms.OperationError{Operation: &Ydb_Operations.Operation{Status: Ydb.StatusIds_UNAUTHORIZED}},
+		"gRPC NotFound":         status.Error(codes.NotFound, "task not found"),
+		"gRPC Unauthenticated":  status.Error(codes.Unauthenticated, "invalid credentials"),
+		"gRPC PermissionDenied": status.Error(codes.PermissionDenied, "access denied"),
+		"unknown error":         errors.New("invalid response"),
+	} {
+		for _, action := range []string{DrainWaitTimeoutActionStop, DrainWaitTimeoutActionForce} {
+			t.Run(name+"/"+action, func(t *testing.T) {
+				ctx, cancel := context.WithCancelCause(context.Background())
+				defer cancel(nil)
+				dropped, reads := false, 0
+				var drainCtx context.Context
+				cl := &drainCMS{
+					params: &cms.MaintenanceTaskParams{}, dropped: &dropped,
+					getTask: func(ctx context.Context, _ string) (cms.MaintenanceTask, error) {
+						drainCtx = ctx
+						reads++
+						return nil, fmt.Errorf("GetMaintenanceTask: %w", getErr)
+					},
+				}
+				rst := &drainRestarter{}
+				r := &Rolling{
+					cms: cl, restarter: rst, logger: zap.NewNop().Sugar(), state: &state{restartTaskUID: "restart"},
+					opts: &RestartOptions{WithDrain: true, DrainWaitTimeout: time.Second, DrainWaitTimeoutAction: action},
+				}
+				err := r.restartNode(ctx, &Ydb_Maintenance.Node{NodeId: 42}, cancel)
+				if !errors.Is(err, getErr) || !errors.Is(context.Cause(ctx), getErr) {
+					t.Fatalf("permanent error lost: error=%v cause=%v", err, context.Cause(ctx))
+				}
+				if reads != 1 || rst.calls != 0 || !dropped || drainCtx.Err() != context.Canceled {
+					t.Fatalf("reads=%d restarts=%d dropped=%v drain context=%v", reads, rst.calls, dropped, drainCtx.Err())
+				}
+			})
+		}
 	}
 }
 

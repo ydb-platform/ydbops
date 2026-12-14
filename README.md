@@ -109,8 +109,13 @@ until the drain action reaches `ACTION_STATUS_PERFORMED`.
 ydbops restart --with-drain --drain-wait-timeout 10m --drain-wait-timeout-action force
 ```
 
-CMS errors and cancellation stop the operation even with `force`. Drain tasks
-are removed after the node restart or when draining fails.
+Transient `GetMaintenanceTask` errors (gRPC `Unavailable`/`DeadlineExceeded` or
+CMS `UNAVAILABLE`) are retried until the original `--drain-wait-timeout` expires.
+At that deadline, `stop` returns an error; `force` logs a warning and restarts the
+node even if drain completion could not be confirmed. Permanent status errors,
+including `NOT_FOUND` and `UNAUTHORIZED`, stop the operation immediately even with
+`force`. Cancellation also stops the operation. Drain tasks are removed after the
+node restart or when draining fails.
 
 ## For developers:
 

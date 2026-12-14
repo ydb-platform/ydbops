@@ -2,11 +2,15 @@ package rolling
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/ydb-platform/ydb-go-genproto/draft/protos/Ydb_Maintenance"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ydb-platform/ydbops/pkg/client/cms"
 )
@@ -74,6 +78,9 @@ func (r *Rolling) drainNode(ctx context.Context, node *Ydb_Maintenance.Node, tas
 		// Observe completion through GetMaintenanceTask, including the first
 		// check after creation. RefreshMaintenanceTask is not a status read.
 		task, getErr := cl.GetMaintenanceTask(taskID)
+		if getErr != nil && !isRetryableDrainStatusError(getErr) {
+			return fmt.Errorf("drain task %s failed for node %d: %w", taskID, node.NodeId, getErr)
+		}
 		if err = waitCtx.Err(); err != nil {
 			break
 		}
@@ -98,6 +105,15 @@ func (r *Rolling) drainNode(ctx context.Context, node *Ydb_Maintenance.Node, tas
 		return fmt.Errorf("drain task %s for node %d exceeded %s: %w", taskID, node.NodeId, r.opts.DrainWaitTimeout, context.DeadlineExceeded)
 	}
 	return fmt.Errorf("drain task %s failed for node %d: %w", taskID, node.NodeId, err)
+}
+
+func isRetryableDrainStatusError(err error) bool {
+	var opErr *cms.OperationError
+	if errors.As(err, &opErr) {
+		return opErr.Operation.GetStatus() == Ydb.StatusIds_UNAVAILABLE
+	}
+	return errors.Is(err, context.DeadlineExceeded) ||
+		status.Code(err) == codes.Unavailable || status.Code(err) == codes.DeadlineExceeded
 }
 
 func drainPerformed(task cms.MaintenanceTask) bool {
