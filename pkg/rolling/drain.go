@@ -30,28 +30,29 @@ func (r *Rolling) restartNode(ctx context.Context, node *Ydb_Maintenance.Node, c
 			r.logger.Debugf("Dropping drain task %s for node %d", taskID, node.NodeId)
 			if cleanupErr := r.cleanupMaintenanceTask(ctx, taskID); cleanupErr != nil {
 				r.logger.Errorf("Failed to drop drain task %s for node %d: %v", taskID, node.NodeId, cleanupErr)
-				err = &drainError{errors.Join(err, cleanupErr)}
-				if cancel != nil {
-					cancel(err)
-				}
+				err = stopRestartOnDrainError(errors.Join(err, cleanupErr), cancel)
 				return
 			}
 			r.logger.Debugf("Dropped drain task %s for node %d", taskID, node.NodeId)
 		}()
 		if err := r.drainNode(ctx, node, taskID); err != nil {
-			failure := &drainError{err}
 			// Stop peer workers before cleanup, which may take up to 30 seconds.
 			// Preserve the failure as the cancellation cause for the status loop.
-			if cancel != nil {
-				cancel(failure)
-			}
-			return failure
+			return stopRestartOnDrainError(err, cancel)
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return &drainError{err}
 	}
 	return r.restarter.RestartNode(node)
+}
+
+func stopRestartOnDrainError(err error, cancel context.CancelCauseFunc) error {
+	failure := &drainError{err}
+	if cancel != nil {
+		cancel(failure)
+	}
+	return failure
 }
 
 func (r *Rolling) drainNode(ctx context.Context, node *Ydb_Maintenance.Node, taskID string) error {

@@ -39,6 +39,7 @@ func (c *drainCMS) WithContext(ctx context.Context) cms.Client {
 	clone.ctx = ctx
 	return &clone
 }
+
 func (c *drainCMS) CreateMaintenanceTask(p cms.MaintenanceTaskParams) (cms.MaintenanceTask, error) {
 	*c.params = p
 	if c.created != nil {
@@ -46,12 +47,14 @@ func (c *drainCMS) CreateMaintenanceTask(p cms.MaintenanceTaskParams) (cms.Maint
 	}
 	return &Ydb_Maintenance.MaintenanceTaskResult{ActionGroupStates: []*Ydb_Maintenance.ActionGroupStates{{ActionStates: []*Ydb_Maintenance.ActionState{{Status: c.status}}}}}, c.createErr
 }
+
 func (c *drainCMS) GetMaintenanceTask(id string) (cms.MaintenanceTask, error) {
 	if c.getTask != nil {
 		return c.getTask(c.ctx, id)
 	}
 	return &Ydb_Maintenance.MaintenanceTaskResult{ActionGroupStates: []*Ydb_Maintenance.ActionGroupStates{{ActionStates: []*Ydb_Maintenance.ActionState{{Status: c.status}}}}}, c.getErr
 }
+
 func (c *drainCMS) DropMaintenanceTask(id string) (string, error) {
 	*c.dropped = true
 	if c.dropTask != nil {

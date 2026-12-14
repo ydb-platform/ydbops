@@ -34,17 +34,20 @@ func (c *stopCleanupCMS) WithContext(ctx context.Context) cms.Client {
 	clone.ctx = ctx
 	return &clone
 }
+
 func (c *stopCleanupCMS) CreateMaintenanceTask(p cms.MaintenanceTaskParams) (cms.MaintenanceTask, error) {
 	c.state.mu.Lock()
 	c.state.nodes[p.TaskUID] = p.Nodes[0].NodeId
 	c.state.mu.Unlock()
 	return &Ydb_Maintenance.MaintenanceTaskResult{}, nil
 }
+
 func (c *stopCleanupCMS) taskNode(id string) uint32 {
 	c.state.mu.Lock()
 	defer c.state.mu.Unlock()
 	return c.state.nodes[id]
 }
+
 func (c *stopCleanupCMS) GetMaintenanceTask(id string) (cms.MaintenanceTask, error) {
 	switch c.taskNode(id) {
 	case 1:
@@ -60,6 +63,7 @@ func (c *stopCleanupCMS) GetMaintenanceTask(id string) (cms.MaintenanceTask, err
 	}
 	return &Ydb_Maintenance.MaintenanceTaskResult{ActionGroupStates: []*Ydb_Maintenance.ActionGroupStates{{ActionStates: []*Ydb_Maintenance.ActionState{{Status: Ydb_Maintenance.ActionState_ACTION_STATUS_PERFORMED}}}}}, nil
 }
+
 func (c *stopCleanupCMS) DropMaintenanceTask(id string) (string, error) {
 	if c.taskNode(id) == 1 {
 		close(c.state.cleaning)
