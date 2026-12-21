@@ -130,9 +130,11 @@ func nodeIdFromAction(action *Action) uint32 {
 }
 
 func (s *YdbMock) givePerformedOrPendingStatus(taskOptions *MaintenanceTaskOptions, action *Action) *ActionState {
-	currentNodeID := nodeIdFromAction(action)
-
-	status := s.setPendingOrPerformed(currentNodeID, taskOptions.AvailabilityMode)
+	// A drain completes independently of the node's maintenance lock.
+	status := ActionState_ACTION_STATUS_PERFORMED
+	if action.GetDrainAction() == nil {
+		status = s.setPendingOrPerformed(nodeIdFromAction(action), taskOptions.AvailabilityMode)
+	}
 
 	return &ActionState{
 		Action:    action,

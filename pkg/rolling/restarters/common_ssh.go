@@ -87,7 +87,7 @@ func (r sshRestarter) restartNodeBySystemdUnit(
 	}()
 
 	if err := cmd.Start(); err != nil {
-		r.logger.Errorf("Failed to start remote command: ", err)
+		r.logger.Errorf("Failed to start remote command: %v", err)
 		return err
 	}
 
@@ -95,7 +95,7 @@ func (r sshRestarter) restartNodeBySystemdUnit(
 	go StreamPipeIntoLogger(stderr, r.logger)
 
 	if err := cmd.Wait(); err != nil {
-		r.logger.Errorf("Remote command finished with an error:", err)
+		r.logger.Errorf("Remote command finished with an error: %v", err)
 		return err
 	}
 

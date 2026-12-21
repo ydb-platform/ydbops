@@ -62,6 +62,8 @@ const (
 	maintenanceCleanupTimeout = 30 * time.Second
 )
 
+var errNodeRestartFailed = errors.New("failed to restart node")
+
 type Executer interface {
 	Execute() error
 }
@@ -176,7 +178,8 @@ func (r *Rolling) DoRestart(ctx context.Context) (err error) {
 			return
 		}
 		var drainErr *drainError
-		if !errors.As(err, &drainErr) && (ctx.Err() == nil || !r.opts.CleanupOnExit) {
+		interrupted := r.opts.CleanupOnExit && ctx.Err() != nil
+		if !interrupted && !errors.As(err, &drainErr) && !errors.Is(err, errNodeRestartFailed) {
 			return
 		}
 		if cleanupErr := r.cleanupMaintenanceTask(ctx, taskParams.TaskUID); cleanupErr != nil {
@@ -329,8 +332,6 @@ func (r *Rolling) handleRestartStatus(ctx context.Context, statuses <-chan resta
 	for i := 0; i < expectedRestarts; i++ {
 		select {
 		case <-ctx.Done():
-			// if we caught cancellation here, we will close the done channel of restartHandler as soon as this function
-			// exits, restartHandler will exit as well
 			return context.Cause(ctx)
 		case st := <-statuses:
 			if st.err == nil {
@@ -342,19 +343,21 @@ func (r *Rolling) handleRestartStatus(ctx context.Context, statuses <-chan resta
 			if errors.As(st.err, &drainErr) {
 				return st.err
 			}
-			retriesUntilNow := r.state.retriesMadeForNode[st.nodeID]
 			r.state.retriesMadeForNode[st.nodeID]++
+			attempt := r.state.retriesMadeForNode[st.nodeID]
 
 			r.logger.Warnf(
-				"Failed to restart node with id: %d, attempt number %v, because of: %s",
+				"Failed to restart node with id: %d, attempt number %d, because of: %v",
 				st.nodeID,
-				retriesUntilNow,
-				st.err.Error(),
+				attempt,
+				st.err,
 			)
 
-			if retriesUntilNow+1 == r.opts.RestartRetryNumber {
-				r.atomicRememberComplete(st.as.GetActionUid())
-				r.logger.Warnf("Failed to retry node %v specified number of times (%v)", st.nodeID, r.opts.RestartRetryNumber)
+			if attempt >= r.opts.RestartRetryNumber {
+				return fmt.Errorf("%w %d on attempt %d: %w", errNodeRestartFailed, st.nodeID, attempt, st.err)
+			}
+			if st.resume != nil {
+				close(st.resume)
 			}
 		}
 	}
@@ -451,6 +454,9 @@ func (r *Rolling) processActionGroupStates(ctx context.Context, actions []*Ydb_M
 
 	if err := <-done; err != nil {
 		return false, err
+	}
+	if len(r.completedActions) == 0 {
+		return false, nil
 	}
 
 	return r.completeRestartActions(ctx, len(actions)), nil

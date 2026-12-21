@@ -158,8 +158,9 @@ func (s *YdbMock) DropMaintenanceTask(ctx context.Context, req *DropMaintenanceT
 	for _, ag := range s.tasks[req.TaskUid].actionGroups {
 		for _, action := range ag.Actions {
 			delete(s.actionToActionUID, action)
-			actionNodeId := action.GetLockAction().Scope.GetNodeId()
-			s.isNodeCurrentlyReleased[actionNodeId] = false
+			if lock := action.GetLockAction(); lock != nil {
+				s.isNodeCurrentlyReleased[lock.Scope.GetNodeId()] = false
+			}
 		}
 	}
 	delete(s.tasks, req.TaskUid)
