@@ -62,6 +62,8 @@ const (
 	maintenanceCleanupTimeout = 30 * time.Second
 )
 
+var errNodeRestartFailed = errors.New("failed to restart node")
+
 type Executer interface {
 	Execute() error
 }
@@ -176,7 +178,7 @@ func (r *Rolling) DoRestart(ctx context.Context) (err error) {
 			return
 		}
 		var drainErr *drainError
-		if !errors.As(err, &drainErr) && (ctx.Err() == nil || !r.opts.CleanupOnExit) {
+		if !errors.As(err, &drainErr) && !errors.Is(err, errNodeRestartFailed) && (ctx.Err() == nil || !r.opts.CleanupOnExit) {
 			return
 		}
 		if cleanupErr := r.cleanupMaintenanceTask(ctx, taskParams.TaskUID); cleanupErr != nil {
@@ -353,8 +355,7 @@ func (r *Rolling) handleRestartStatus(ctx context.Context, statuses <-chan resta
 			)
 
 			if retriesUntilNow+1 == r.opts.RestartRetryNumber {
-				r.atomicRememberComplete(st.as.GetActionUid())
-				r.logger.Warnf("Failed to retry node %v specified number of times (%v)", st.nodeID, r.opts.RestartRetryNumber)
+				return fmt.Errorf("%w %d on attempt %d: %w", errNodeRestartFailed, st.nodeID, retriesUntilNow+1, st.err)
 			}
 		}
 	}

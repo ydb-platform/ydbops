@@ -2,10 +2,14 @@ package tests
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 	"github.com/ydb-platform/ydb-go-genproto/draft/protos/Ydb_Maintenance"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Auth"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Cms"
@@ -22,6 +26,47 @@ var _ = Describe("Test Rolling", func() {
 
 	BeforeEach(RunBeforeEach)
 	AfterEach(RunAfterEach)
+
+	It("returns a nonzero exit code when SSH fails after drain", func(ctx SpecContext) {
+		ydb.SetNodeConfiguration([][]uint32{{50001}}, map[uint32]mock.TestNodeInfo{
+			50001: {IsDynnode: true, TenantName: "/Root/test"},
+		})
+		dir := GinkgoT().TempDir()
+		ssh := filepath.Join(dir, "ssh")
+		Expect(os.WriteFile(ssh, []byte(`#!/bin/sh
+echo "$*" >> "$0.calls"
+exit 88
+`), 0o700)).To(Succeed())
+
+		cmd := exec.CommandContext(ctx, filepath.Join("..", "bin", "ydbops"), "restart",
+			"--endpoint", "grpcs://localhost:2135", "--user", mock.TestUser,
+			"--ca-file", filepath.Join("test-data", "ssl-data", "ca.crt"),
+			"--tenant", "--hosts=50001", "--systemd-unit=c4.service", "--restart-retry-number=1",
+			"--with-drain", "--drain-wait-timeout=20s", "--drain-wait-timeout-action=stop", "--verbose")
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+		output, err := cmd.CombinedOutput()
+		Expect(err).To(BeAssignableToTypeOf(&exec.ExitError{}), "%s", output)
+		Expect(cmd.ProcessState.ExitCode()).To(Equal(1), "%s", output)
+		Expect(string(output)).To(ContainSubstring("for node 50001: ACTION_STATUS_PERFORMED"))
+		Expect(string(output)).To(ContainSubstring("failed to restart node 50001 on attempt 1: exit status 88"))
+		calls, err := os.ReadFile(ssh + ".calls")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.Split(strings.TrimSpace(string(calls)), "\n")).To(ConsistOf(ContainSubstring("systemctl restart c4.service")))
+
+		var created, dropped []string
+		for _, req := range ydb.RequestLog {
+			switch req := req.(type) {
+			case *Ydb_Maintenance.CreateMaintenanceTaskRequest:
+				created = append(created, req.GetTaskOptions().GetTaskUid())
+			case *Ydb_Maintenance.DropMaintenanceTaskRequest:
+				dropped = append(dropped, req.GetTaskUid())
+			case *Ydb_Maintenance.CompleteActionRequest:
+				Fail("reported a failed restart to CMS as complete")
+			}
+		}
+		Expect(created).To(HaveLen(2))
+		Expect(dropped).To(Equal([]string{created[1], created[0]}))
+	}, SpecTimeout(30*time.Second))
 
 	DescribeTable("restart", RunTestCase,
 		Entry("restart 2 out of 8 nodes, nodes should be determined by --started filter", TestCase{
