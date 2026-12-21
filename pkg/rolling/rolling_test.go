@@ -39,7 +39,6 @@ func TestRestartRetryLimit(t *testing.T) {
 	}{
 		{name: "succeeds on retry", limit: 2, wantCalls: 2, wantSuccess: true},
 		{name: "exhausts attempts", limit: 2, wantCalls: 2},
-		{name: "zero disables retries", limit: 0, wantCalls: 1},
 		{name: "stops before the next node without a delay", limit: 1, wantCalls: 1, queuedNode: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -353,7 +353,7 @@ func (r *Rolling) handleRestartStatus(ctx context.Context, statuses <-chan resta
 				st.err,
 			)
 
-			if attempt >= r.opts.RestartRetryNumber {
+			if attempt == r.opts.RestartRetryNumber {
 				return fmt.Errorf("%w %d on attempt %d: %w", errNodeRestartFailed, st.nodeID, attempt, st.err)
 			}
 			if st.resume != nil {

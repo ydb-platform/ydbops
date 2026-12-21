@@ -99,7 +99,7 @@ Examples:
 2) --ssh-args "ssh -o ProxyCommand=\"...\""`)
 
 	fs.IntVar(&o.RestartRetryNumber, "restart-retry-number", DefaultRetryCount,
-		"Maximum number of restart attempts per node, including the first attempt")
+		fmt.Sprintf("How many times a node should be retried on error, default %v", DefaultRetryCount))
 
 	fs.IntVar(&o.CMSQueryInterval, "cms-query-interval", DefaultCMSQueryIntervalSeconds,
 		fmt.Sprintf("How often to query CMS while waiting for new permissions %v", DefaultCMSQueryIntervalSeconds))
