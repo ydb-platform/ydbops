@@ -2,6 +2,7 @@ package rolling
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -16,7 +17,6 @@ type restartStatus struct {
 	nodeID uint32
 	as     *Ydb_Maintenance.ActionState
 	err    error
-	resume chan struct{}
 }
 
 type restartHandler struct {
@@ -81,7 +81,18 @@ func (rh *restartHandler) runWorker() {
 			} else {
 				err = rh.restarter.RestartNode(node)
 			}
-			if !rh.reportStatus(restartStatus{nodeID: lock.Scope.GetNodeId(), as: as, err: err}) {
+			select {
+			case <-rh.ctx.Done():
+				return
+			case rh.statusCh <- restartStatus{
+				nodeID: lock.Scope.GetNodeId(),
+				as:     as,
+				err:    err,
+			}:
+			}
+
+			var drainErr *drainError
+			if errors.As(err, &drainErr) {
 				return
 			}
 			select {
@@ -91,28 +102,6 @@ func (rh *restartHandler) runWorker() {
 				continue
 			}
 		}
-	}
-}
-
-func (rh *restartHandler) reportStatus(st restartStatus) bool {
-	// On failure, wait for the retry decision before taking another node,
-	// even when the delay between restarts is zero.
-	if st.err != nil {
-		st.resume = make(chan struct{})
-	}
-	select {
-	case <-rh.ctx.Done():
-		return false
-	case rh.statusCh <- st:
-	}
-	if st.resume == nil {
-		return true
-	}
-	select {
-	case <-rh.ctx.Done():
-		return false
-	case <-st.resume:
-		return true
 	}
 }
 

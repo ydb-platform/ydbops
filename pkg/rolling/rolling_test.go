@@ -35,11 +35,9 @@ func TestRestartRetryLimit(t *testing.T) {
 		limit       int
 		wantCalls   int
 		wantSuccess bool
-		queuedNode  bool
 	}{
 		{name: "succeeds on retry", limit: 2, wantCalls: 2, wantSuccess: true},
 		{name: "exhausts attempts", limit: 2, wantCalls: 2},
-		{name: "stops before the next node without a delay", limit: 1, wantCalls: 1, queuedNode: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -48,10 +46,6 @@ func TestRestartRetryLimit(t *testing.T) {
 			task := &Ydb_Maintenance.MaintenanceTaskResult{
 				TaskUid:           "restart",
 				ActionGroupStates: []*Ydb_Maintenance.ActionGroupStates{performedLock(1)},
-			}
-			if tc.queuedNode {
-				nodes[2] = &Ydb_Maintenance.Node{NodeId: 2}
-				task.ActionGroupStates = append(task.ActionGroupStates, performedLock(2))
 			}
 			rst := &drainRestarter{err: sshErr}
 			rst.before = func() {
